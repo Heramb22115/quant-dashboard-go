@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: quant-workspace-api
+    runtime: docker
+    rootDir: go-api
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8000
+      - key: DATABASE_URL
+        sync: false
