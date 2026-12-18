@@ -36,6 +36,35 @@ type App struct {
 	buckets   map[string]*rateBucket
 }
 
+type timingWriter struct {
+	http.ResponseWriter
+	start       time.Time
+	wroteHeader bool
+}
+
+func (tw *timingWriter) setElapsedHeader() {
+	if tw.Header().Get("X-Elapsed-Ms") == "" {
+		elapsedMs := time.Since(tw.start).Milliseconds()
+		tw.Header().Set("X-Elapsed-Ms", strconv.FormatInt(elapsedMs, 10))
+	}
+}
+
+func (tw *timingWriter) WriteHeader(code int) {
+	if !tw.wroteHeader {
+		tw.setElapsedHeader()
+		tw.wroteHeader = true
+	}
+	tw.ResponseWriter.WriteHeader(code)
+}
+
+func (tw *timingWriter) Write(b []byte) (int, error) {
+	if !tw.wroteHeader {
+		tw.setElapsedHeader()
+		tw.wroteHeader = true
+	}
+	return tw.ResponseWriter.Write(b)
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -71,6 +100,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", app.handleRoot)
 	mux.HandleFunc("/health", app.handleHealth)
+	mux.HandleFunc("/readyz", app.handleReadyz)
 	mux.HandleFunc("/metrics", app.handleMetrics)
 	mux.HandleFunc("/stocks/", app.market.handleStocks)
 	mux.HandleFunc("/technicals/", app.market.handleTechnicals)
@@ -119,22 +149,25 @@ func (a *App) withMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Owner-Key, X-Request-ID")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Elapsed-Ms, X-Request-ID, X-Data-Source")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
+		tw := &timingWriter{ResponseWriter: w, start: start}
+
 		defer func() {
 			if rec := recover(); rec != nil {
 				a.logger.Error("panic recovered", "req_id", reqID, "panic", rec)
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+				writeJSON(tw, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 			}
 		}()
 
 		ip := clientIP(r)
 		if !a.allowRate(ip) {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+			writeJSON(tw, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
 			return
 		}
 
@@ -142,10 +175,10 @@ func (a *App) withMiddleware(next http.Handler) http.Handler {
 		a.reqsTotal++
 		a.mu.Unlock()
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(tw, r)
+		tw.setElapsedHeader()
 
-		elapsedMs := time.Since(start).Milliseconds()
-		w.Header().Set("X-Elapsed-Ms", strconv.FormatInt(elapsedMs, 10))
+		elapsedMs, _ := strconv.ParseInt(tw.Header().Get("X-Elapsed-Ms"), 10, 64)
 		a.logger.Info("http_done", "req_id", reqID, "method", r.Method, "path", r.URL.Path, "ms", elapsedMs)
 	})
 }
@@ -192,15 +225,24 @@ func (a *App) handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"uptime_sec": int(time.Since(a.startTime).Seconds()),
+	})
+}
+
+func (a *App) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 
 	dbOK := a.db.Ping(ctx) == nil
 	code := http.StatusOK
+	status := "ready"
 	if !dbOK {
 		code = http.StatusServiceUnavailable
+		status = "degraded"
 	}
-	writeJSON(w, code, map[string]any{"status": "ok", "db_connected": dbOK})
+	writeJSON(w, code, map[string]any{"status": status, "db_connected": dbOK})
 }
 
 func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
