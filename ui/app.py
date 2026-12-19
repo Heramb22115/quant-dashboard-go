@@ -55,8 +55,7 @@ DEFAULT_PRESETS = {
     },
 }
 
-
-def probe_backend(owner_key: str, timeout_s: float = 6.0):
+def probe_backend(owner_key: str, timeout_s=(4.0, 10.0)):
     headers = {"X-Owner-Key": owner_key}
     health_ok = False
     ready_ok = False
@@ -69,7 +68,7 @@ def probe_backend(owner_key: str, timeout_s: float = 6.0):
         if not health_ok:
             detail = f"/health returned HTTP {r.status_code}"
     except requests.exceptions.RequestException as exc:
-        detail = f"/health unreachable: {exc.__class__.__name__}"
+        detail = f"/health {exc.__class__.__name__}"
 
     if health_ok:
         try:
@@ -79,65 +78,64 @@ def probe_backend(owner_key: str, timeout_s: float = 6.0):
             ready_ok = r.status_code == 200 and db_connected
             if not ready_ok:
                 detail = f"/readyz status={payload.get('status', r.status_code)} db_connected={db_connected}"
-        except Exception as exc:
-            detail = f"/readyz check failed: {exc.__class__.__name__}"
+        except requests.exceptions.RequestException as exc:
+            detail = f"/readyz {exc.__class__.__name__}"
 
     return health_ok, ready_ok, db_connected, detail
 
 
-def render_startup_gate(owner_key: str, max_wait_s: int = 75, poll_interval_s: float = 3.0) -> bool:
+@st.fragment(run_every="4s")
+def _startup_probe_fragment(owner_key: str, max_wait_s: int = 120):
+    started = st.session_state.setdefault("gate_started_at", time.monotonic())
+    elapsed = time.monotonic() - started
+
+    h_ok, r_ok, _, detail = probe_backend(owner_key)
+    st.session_state["last_gate_probe"] = {
+        "h_ok": h_ok,
+        "r_ok": r_ok,
+        "detail": detail,
+        "elapsed": elapsed,
+    }
+
+    if h_ok and r_ok:
+        st.session_state["backend_ready"] = True
+        st.session_state.pop("gate_started_at", None)
+        st.rerun(scope="app")
+
+    c1, c2 = st.columns(2)
+    c1.metric("/health (Container)", "OK" if h_ok else "Waking")
+    c2.metric("/readyz (Neon DB)", "Ready" if r_ok else ("Waiting" if h_ok else "Pending"))
+    st.progress(min(1.0, elapsed / max_wait_s))
+    st.caption(f"Elapsed: {elapsed:.0f}s / {max_wait_s}s · {detail or 'Waiting for cold start...'}")
+
+    if elapsed >= max_wait_s:
+        st.session_state["gate_timed_out"] = True
+
+
+def render_startup_gate(owner_key: str, max_wait_s: int = 120) -> bool:
     if st.session_state.get("backend_ready"):
         return True
 
     st.title("💹 Quant Workspace")
     st.caption(f"Owner: `{owner_key}` · Backend: `{API_URL}`")
 
-    status_box = st.status("Waking Render backend & verifying PostgreSQL...", expanded=True)
-    progress = st.progress(0)
-    col_a, col_b = st.columns(2)
-    health_metric = col_a.empty()
-    ready_metric = col_b.empty()
+    with st.status("Waking Render backend & verifying PostgreSQL...", expanded=True):
+        if not st.session_state.get("gate_timed_out"):
+            _startup_probe_fragment(owner_key, max_wait_s=max_wait_s)
+        else:
+            last = st.session_state.get("last_gate_probe", {})
+            st.warning(f"Timed out after {max_wait_s}s ({last.get('detail', 'unreachable')}).")
 
-    start = time.monotonic()
-    auto_poll = st.session_state.get("auto_poll_gate", True)
-
-    while auto_poll:
-        elapsed = time.monotonic() - start
-        pct = min(100, int((elapsed / max_wait_s) * 100))
-        progress.progress(pct)
-
-        h_ok, r_ok, _, detail = probe_backend(owner_key)
-        health_metric.metric("/health (Container)", "OK" if h_ok else "Waking")
-        ready_metric.metric("/readyz (Neon DB)", "Ready" if r_ok else ("Waiting" if h_ok else "Pending"))
-
-        if h_ok and r_ok:
-            st.session_state["backend_ready"] = True
-            status_box.update(label="Backend & PostgreSQL ready", state="complete", expanded=False)
-            progress.progress(100)
-            st.rerun()
-
-        status_box.write(
-            f"Elapsed: `{elapsed:.0f}s` / `{max_wait_s}s` · {detail or 'Waiting for cold start...'}"
-        )
-
-        if elapsed >= max_wait_s:
-            st.session_state["auto_poll_gate"] = False
-            status_box.update(label="Startup check timed out", state="error", expanded=True)
-            break
-
-        time.sleep(poll_interval_s)
-
-    c1, c2 = st.columns(2)
-    if c1.button("Retry Health & Readyz Check", type="primary"):
-        st.session_state["auto_poll_gate"] = True
+    b1, b2 = st.columns(2)
+    if b1.button("Retry Health & Readyz Check", type="primary"):
+        st.session_state["gate_started_at"] = time.monotonic()
+        st.session_state["gate_timed_out"] = False
         st.rerun()
-    if c2.button("Open Dashboard Anyway"):
+    if b2.button("Open Dashboard Anyway"):
         st.session_state["backend_ready"] = True
         st.rerun()
 
     return False
-
-
 def api_request(method: str, path: str, params=None, payload=None, show_badge: bool = False):
     headers = {"X-Owner-Key": st.session_state.get("owner_key", DEFAULT_OWNER)}
     url = f"{API_URL}/{path.lstrip('/')}"
