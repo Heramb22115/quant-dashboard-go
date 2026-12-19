@@ -56,6 +56,88 @@ DEFAULT_PRESETS = {
 }
 
 
+def probe_backend(owner_key: str, timeout_s: float = 6.0):
+    headers = {"X-Owner-Key": owner_key}
+    health_ok = False
+    ready_ok = False
+    db_connected = False
+    detail = ""
+
+    try:
+        r = requests.get(f"{API_URL}/health", headers=headers, timeout=timeout_s)
+        health_ok = r.status_code == 200
+        if not health_ok:
+            detail = f"/health returned HTTP {r.status_code}"
+    except requests.exceptions.RequestException as exc:
+        detail = f"/health unreachable: {exc.__class__.__name__}"
+
+    if health_ok:
+        try:
+            r = requests.get(f"{API_URL}/readyz", headers=headers, timeout=timeout_s)
+            payload = r.json() if r.content else {}
+            db_connected = bool(payload.get("db_connected"))
+            ready_ok = r.status_code == 200 and db_connected
+            if not ready_ok:
+                detail = f"/readyz status={payload.get('status', r.status_code)} db_connected={db_connected}"
+        except Exception as exc:
+            detail = f"/readyz check failed: {exc.__class__.__name__}"
+
+    return health_ok, ready_ok, db_connected, detail
+
+
+def render_startup_gate(owner_key: str, max_wait_s: int = 75, poll_interval_s: float = 3.0) -> bool:
+    if st.session_state.get("backend_ready"):
+        return True
+
+    st.title("💹 Quant Workspace")
+    st.caption(f"Owner: `{owner_key}` · Backend: `{API_URL}`")
+
+    status_box = st.status("Waking Render backend & verifying PostgreSQL...", expanded=True)
+    progress = st.progress(0)
+    col_a, col_b = st.columns(2)
+    health_metric = col_a.empty()
+    ready_metric = col_b.empty()
+
+    start = time.monotonic()
+    auto_poll = st.session_state.get("auto_poll_gate", True)
+
+    while auto_poll:
+        elapsed = time.monotonic() - start
+        pct = min(100, int((elapsed / max_wait_s) * 100))
+        progress.progress(pct)
+
+        h_ok, r_ok, _, detail = probe_backend(owner_key)
+        health_metric.metric("/health (Container)", "OK" if h_ok else "Waking")
+        ready_metric.metric("/readyz (Neon DB)", "Ready" if r_ok else ("Waiting" if h_ok else "Pending"))
+
+        if h_ok and r_ok:
+            st.session_state["backend_ready"] = True
+            status_box.update(label="Backend & PostgreSQL ready", state="complete", expanded=False)
+            progress.progress(100)
+            st.rerun()
+
+        status_box.write(
+            f"Elapsed: `{elapsed:.0f}s` / `{max_wait_s}s` · {detail or 'Waiting for cold start...'}"
+        )
+
+        if elapsed >= max_wait_s:
+            st.session_state["auto_poll_gate"] = False
+            status_box.update(label="Startup check timed out", state="error", expanded=True)
+            break
+
+        time.sleep(poll_interval_s)
+
+    c1, c2 = st.columns(2)
+    if c1.button("Retry Health & Readyz Check", type="primary"):
+        st.session_state["auto_poll_gate"] = True
+        st.rerun()
+    if c2.button("Open Dashboard Anyway"):
+        st.session_state["backend_ready"] = True
+        st.rerun()
+
+    return False
+
+
 def api_request(method: str, path: str, params=None, payload=None, show_badge: bool = False):
     headers = {"X-Owner-Key": st.session_state.get("owner_key", DEFAULT_OWNER)}
     url = f"{API_URL}/{path.lstrip('/')}"
@@ -87,6 +169,8 @@ def api_request(method: str, path: str, params=None, payload=None, show_badge: b
                 st.toast("Waking Render backend (cold start)...", icon="⏳")
                 time.sleep(3)
 
+    st.session_state["backend_ready"] = False
+    st.session_state["auto_poll_gate"] = False
     st.error(f"API error on `{path}`: {last_err}")
     return None
 
@@ -102,8 +186,17 @@ def fmt_price(val):
 
 # --- Sidebar: Workspace, Layouts & Controls ---
 st.sidebar.title("Workspace Controls")
-owner_key = st.sidebar.text_input("Workspace / Owner Key", value=DEFAULT_OWNER)
-st.session_state["owner_key"] = owner_key.strip() or "default"
+owner_input = st.sidebar.text_input("Workspace / Owner Key", value=st.session_state.get("owner_key", DEFAULT_OWNER))
+owner_key = owner_input.strip() or "default"
+st.session_state["owner_key"] = owner_key
+
+if st.sidebar.button("Recheck Backend (/health & /readyz)"):
+    st.session_state["backend_ready"] = False
+    st.session_state["auto_poll_gate"] = True
+    st.rerun()
+
+if not render_startup_gate(owner_key):
+    st.stop()
 
 ticker = st.sidebar.text_input("Active Ticker", value="AAPL").strip().upper() or "AAPL"
 watchlist_name = st.sidebar.text_input("Watchlist Name", value="main").strip() or "main"
